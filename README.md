@@ -20,7 +20,7 @@ The service installer creates or updates the `issuescan` systemd service. Use `s
 
 ## Matching rules
 
-`/rules` lists the current rules and commands. Rules are grouped as `topic`, `problem`, `help`, `detail`, or `resolution`. Defaults include topic signals like `login` (1), problem signals like `can't` (2) and `error` (2), help requests like `need help` (3), details like `error code` (1), and resolution phrases like `fixed` (3). The default alert threshold is 3.
+`/rules` lists the current rules with continuous position numbers and Add, Edit, and Delete buttons. Those positions are used by `/ruledel` and the panel's edit/delete prompts; they shift when rules are deleted. The panel closes after 10 minutes. Rules are grouped as `topic`, `problem`, `help`, `detail`, or `resolution`. Defaults include topic signals like `login` (1), problem signals like `can't` (2) and `error` (2), help requests like `need help` (3), details like `error code` (1), and resolution phrases like `fixed` (3). The default alert threshold is 3.
 
 - `/ruleadd topic 1 login` adds or updates a topic signal.
 - `/ruleadd problem 2 can't` adds or updates a problem signal.
@@ -30,10 +30,11 @@ The service installer creates or updates the `issuescan` systemd service. Use `s
 - `/ruleadd *` starts a bulk prompt. Paste one `/ruleadd ...` command per line; IssueScan previews the parsed rules and asks before saving (up to 100 lines).
 - `/ruleadd 5 login` remains supported and treats the phrase as a topic signal.
 - `/ruleexclude solved` suppresses alerts for messages containing that phrase.
-- `/ruledel 3 8` deletes rules with IDs 3 and 8; `/ruledel all` deletes every configured rule.
+- `/ruledel 3 8` deletes current list positions 3 and 8; `/ruledel all` deletes every configured rule.
 - `/threshold 4` changes the score required to alert.
+- `/threshold literal` alerts on any enabled rule match, including topic and detail rules; exclusions and resolved-issue suppression still apply. Use `/threshold 3` to return to scored mode.
 
-Matching is case-insensitive and requires whole-word or whole-phrase boundaries. For each signal category, only its strongest matched weight contributes, so overlapping phrases do not inflate the score. Resolution weight is subtracted, and an exclusion phrase suppresses the alert. A bare topic such as `login` is informational and scores low; `can't log in` combines problem and topic signals, while a help request such as `can anyone help` adds another signal. Messages are classified as unresolved problems, help requests, informational mentions, resolved issues, or noise; alerts are sent only for likely unresolved problems and help requests that reach the threshold.
+Matching is case-insensitive and requires whole-word or whole-phrase boundaries. For each signal category, only its strongest matched weight contributes, so overlapping phrases do not inflate the score. Resolution weight is subtracted, and an exclusion phrase suppresses the alert. A bare topic such as `login` is informational and scores low; `can't log in` combines problem and topic signals, while a help request such as `can anyone help` adds another signal. Messages are classified as unresolved problems, help requests, informational mentions, resolved issues, or noise; scored mode alerts only on likely unresolved problems and help requests that reach the threshold. Literal mode alerts on any enabled matching rule, including topic or detail rules; exclusions and resolved issues remain suppressed.
 
 IssueScan keeps up to six recent messages per channel in memory for two minutes. A short follow-up such as `same here` can inherit the likely-issue context from a nearby message. This context is not saved as a conversation history. Each alert has `Useful issue` and `Not an issue` buttons; responses are kept with the alert metadata for 30 days. `/feedback [1-20]` shows recent labeled examples to help tune rules and weights.
 

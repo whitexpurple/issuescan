@@ -41,8 +41,10 @@ class SupportMonitor:
         conn = conn or get_connection()
         try:
             rules = conn.execute("SELECT id,phrase,weight,exclusion,category FROM support_rules WHERE enabled=1 ORDER BY id").fetchall()
-            threshold = int((conn.execute("SELECT value FROM support_settings WHERE setting='threshold'").fetchone() or ("3",))[0])
-            return rules, threshold
+            threshold = (conn.execute("SELECT value FROM support_settings WHERE setting='threshold'").fetchone() or ("3",))[0]
+            mode = "literal" if str(threshold).lower() == "literal" else "scored"
+            minimum = 3 if mode == "literal" else int(threshold)
+            return rules, minimum, mode
         finally:
             if owned:
                 conn.close()
@@ -77,6 +79,8 @@ class SupportMonitor:
         elif contributions.get("problem", 0):
             issue_type = "unresolved problem"
         elif contributions.get("topic", 0):
+            issue_type = "informational mention"
+        elif contributions.get("detail", 0):
             issue_type = "informational mention"
         else:
             issue_type = "noise"
@@ -114,7 +118,7 @@ class SupportMonitor:
             self._prune_context(now)
             if not content:
                 return False
-            rules, threshold = self.rules(conn)
+            rules, threshold, threshold_mode = self.rules(conn)
             score, matches, issue_type = self.match(content, rules, threshold)
             recent = self.recent_by_channel.setdefault(channel_id, deque(maxlen=CONTEXT_MESSAGES))
             while recent and now - recent[0]["at"] > CONTEXT_SECONDS:
@@ -128,8 +132,10 @@ class SupportMonitor:
                 score = max(threshold, prior_issue["score"])
                 matches = prior_issue["matches"]
             recent.append({"at": now, "type": issue_type, "score": score, "matches": matches})
-            if (not matches or score < threshold
-                    or issue_type not in ("unresolved problem", "help request")):
+            scored_alert = (score >= threshold
+                            and issue_type in ("unresolved problem", "help request"))
+            literal_alert = threshold_mode == "literal" and bool(matches) and issue_type != "resolved issue"
+            if not (scored_alert or literal_alert):
                 return False
             message_id = str(message["id"])
             author_id = str(author.get("id") or "unknown")

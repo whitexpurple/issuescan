@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import sqlite3
 import time
 import logging
 from collections import Counter, defaultdict
@@ -18,6 +19,8 @@ from database import get_connection
 SETUP_TTL = 300
 BULK_RULE_LIMIT = 100
 RULES_PANEL_TTL = 10 * 60
+RULE_MANAGE_TTL = 5 * 60
+RULE_CATEGORIES = {"topic", "problem", "help", "detail", "resolution"}
 logger = logging.getLogger(__name__)
 def is_authorized(update):
     try:
@@ -42,6 +45,7 @@ def clear_setup(context):
 def begin_setup(context, step="email"):
     clear_setup(context)
     context.user_data.pop("bulk_ruleadd", None)
+    context.user_data.pop("rule_manage", None)
     state = {"step": step, "expires": time.monotonic() + SETUP_TTL}
     context.user_data["discord_setup"] = state
 
@@ -61,6 +65,7 @@ async def start(update, context):
         return
     clear_setup(context)
     context.user_data.pop("bulk_ruleadd", None)
+    context.user_data.pop("rule_manage", None)
     await update.effective_message.reply_text(
         "IssueScan\n\nLive support-request matching across connected Discord accounts.",
         reply_markup=InlineKeyboardMarkup([
@@ -109,8 +114,9 @@ async def cancel(update, context):
         return
     clear_setup(context)
     context.user_data.pop("bulk_ruleadd", None)
+    context.user_data.pop("rule_manage", None)
     logger.info("Discord setup cancelled by administrator.")
-    await update.effective_message.reply_text("Pending setup or bulk rule entry cancelled. Your current connection is unchanged.")
+    await update.effective_message.reply_text("Pending setup or rule operation cancelled. Your current connection is unchanged.")
 
 
 async def reconnect(update, context):
@@ -118,6 +124,7 @@ async def reconnect(update, context):
         return
     clear_setup(context)
     context.user_data.pop("bulk_ruleadd", None)
+    context.user_data.pop("rule_manage", None)
     manager = context.application.bot_data["discord_session"]
     disconnected = [item for item in manager.summaries() if not item["connected"]]
     if not disconnected:
@@ -182,20 +189,131 @@ async def rules(update, context):
         rows = conn.execute("SELECT id,phrase,weight,exclusion,enabled,category FROM support_rules ORDER BY id").fetchall()
     finally:
         conn.close()
-    lines = [f"Support matching threshold: {threshold}",
-             "Rules (one strongest weight per category; resolution lowers the total):"]
-    lines.extend(f"{row[0]}. {'EXCLUDE' if row[3] else row[5].upper()} · {row[1]} · {row[2]} · {'ON' if row[4] else 'OFF'}" for row in rows)
+    threshold_label = "literal (any matched rule can alert)" if str(threshold).lower() == "literal" else threshold
+    lines = [f"Support matching threshold: {threshold_label}",
+             "Rules (numbers are current list positions; one strongest weight per category; resolution lowers the total):"]
+    lines.extend(f"{number}. {'EXCLUDE' if row[3] else row[5].upper()} · {row[1]} · {row[2]} · {'ON' if row[4] else 'OFF'}"
+                 for number, row in enumerate(rows, 1))
     lines.extend(["", "/ruleadd <category> <weight> <phrase>",
                   "Categories: topic, problem, help, detail, resolution",
                   "/ruleadd * (paste multiple /ruleadd commands)",
                   "/ruleadd <weight> <phrase> (defaults to topic)",
-                  "/ruleexclude <phrase>", "/ruledel <id1> [id2 ...] or /ruledel all",
-                  "/threshold <score>", "/lookback [hours] (explicit scan of recent messages)"])
+                  "/ruleexclude <phrase>", "/ruledel <number1> [number2 ...] or /ruledel all",
+                  "/threshold <score> or /threshold literal",
+                  "/lookback [hours] (explicit scan of recent messages)"])
     await context.application.bot_data["server_lists"].show(
         update, "\n".join(lines),
-        InlineKeyboardMarkup([[InlineKeyboardButton("Close", callback_data="rules:close")]]),
+        InlineKeyboardMarkup([
+            [InlineKeyboardButton("Add rule", callback_data="rules:add"),
+             InlineKeyboardButton("Edit rule", callback_data="rules:edit"),
+             InlineKeyboardButton("Delete rule", callback_data="rules:delete")],
+            [InlineKeyboardButton("Close", callback_data="rules:close")],
+        ]),
         ttl=RULES_PANEL_TTL,
     )
+
+
+def parse_rule_definition(text):
+    parts = str(text or "").strip().split(None, 2)
+    if len(parts) >= 2 and parts[0].lower() == "exclude":
+        phrase = " ".join(parts[1:]).strip()
+        if not phrase or len(phrase) > 100:
+            raise ValueError("Use: exclude <phrase> (up to 100 characters).")
+        return "topic", 0, 1, phrase
+    if len(parts) < 3 or parts[0].lower() not in RULE_CATEGORIES:
+        raise ValueError("Use: <topic|problem|help|detail|resolution> <weight 1-20> <phrase>.")
+    category, raw_weight, phrase = parts[0].lower(), parts[1], parts[2].strip()
+    try:
+        weight = int(raw_weight)
+    except ValueError as error:
+        raise ValueError("Weight must be a number from 1 to 20.") from error
+    if not 1 <= weight <= 20 or not phrase or len(phrase) > 100:
+        raise ValueError("Weight must be 1-20 and phrase must be 1-100 characters.")
+    return category, weight, 0, phrase
+
+
+def current_rule_at_position(conn, position):
+    return conn.execute("SELECT id,phrase,weight,exclusion,enabled,category FROM support_rules "
+                        "ORDER BY id LIMIT 1 OFFSET ?", (position - 1,)).fetchone()
+
+
+async def handle_rule_management_message(update, context, text):
+    state = context.user_data.get("rule_manage")
+    if not state:
+        return False
+    if time.monotonic() >= state["expires"]:
+        context.user_data.pop("rule_manage", None)
+        await update.effective_message.reply_text("Rule editing expired. Start again with /rules.")
+        return True
+    value = str(text or "").strip()
+    if value.lower() == "cancel":
+        context.user_data.pop("rule_manage", None)
+        await update.effective_message.reply_text("Rule change cancelled.")
+        return True
+    step = state["step"]
+    if step in ("edit_number", "delete_number"):
+        try:
+            position = int(value)
+            if position < 1:
+                raise ValueError
+        except ValueError:
+            await update.effective_message.reply_text("Send a positive rule number from /rules, or /cancel.")
+            return True
+        conn = get_connection()
+        try:
+            row = current_rule_at_position(conn, position)
+            if not row:
+                await update.effective_message.reply_text("That rule number is not in the current list. Try another number or /cancel.")
+                return True
+            if step == "delete_number":
+                with conn:
+                    conn.execute("DELETE FROM support_rules WHERE id=?", (row[0],))
+                context.user_data.pop("rule_manage", None)
+                await update.effective_message.reply_text(
+                    f"Deleted rule {position}: {row[1]}. The remaining rule numbers have shifted. Use /rules to view them.")
+                return True
+            state.update(step="edit_definition", rule_id=row[0])
+            old_definition = (f"exclude {row[1]}" if row[3]
+                              else f"{row[5]} {row[2]} {row[1]}")
+            await update.effective_message.reply_text(
+                f"Rule {position} is: {old_definition}\nSend its replacement in the same format, or /cancel.")
+            return True
+        finally:
+            conn.close()
+
+    if step in ("add_definition", "edit_definition"):
+        try:
+            category, weight, exclusion, phrase = parse_rule_definition(value)
+        except ValueError as error:
+            await update.effective_message.reply_text(f"{error} Send /cancel to stop.")
+            return True
+        conn = get_connection()
+        try:
+            with conn:
+                if step == "add_definition":
+                    conn.execute("INSERT INTO support_rules(phrase,weight,exclusion,category) VALUES (?,?,?,?) "
+                                 "ON CONFLICT(phrase) DO UPDATE SET weight=excluded.weight,"
+                                 "exclusion=excluded.exclusion,category=excluded.category,enabled=1",
+                                 (phrase, weight, exclusion, category))
+                    confirmation = (f"Exclusion saved: {phrase}." if exclusion else
+                                    f"Rule saved: {category} · {phrase} · weight {weight}.")
+                else:
+                    conn.execute("UPDATE support_rules SET phrase=?,weight=?,exclusion=?,category=?,enabled=1 WHERE id=?",
+                                 (phrase, weight, exclusion, category, state["rule_id"]))
+                    confirmation = (f"Rule updated to exclusion: {phrase}." if exclusion else
+                                    f"Rule updated: {category} · {phrase} · weight {weight}.")
+        except sqlite3.IntegrityError:
+            # Preserve the pending edit when a duplicate phrase violates the unique rule constraint.
+            await update.effective_message.reply_text(
+                "A rule with that phrase already exists. Choose a different phrase or /cancel.")
+            return True
+        finally:
+            conn.close()
+        context.user_data.pop("rule_manage", None)
+        await update.effective_message.reply_text(confirmation + " Use /rules to view the updated list.")
+        return True
+    context.user_data.pop("rule_manage", None)
+    return False
 
 
 def parse_bulk_rules(text):
@@ -338,7 +456,7 @@ async def ruledel(update, context):
         return
     args = context.args or []
     if not args or (any(arg.lower() == "all" for arg in args) and len(args) != 1):
-        await update.effective_message.reply_text("Usage: /ruledel <id1> [id2 ...] | /ruledel all")
+        await update.effective_message.reply_text("Usage: /ruledel <number1> [number2 ...] | /ruledel all")
         return
     if len(args) == 1 and args[0].lower() == "all":
         conn = get_connection()
@@ -351,38 +469,54 @@ async def ruledel(update, context):
         await update.effective_message.reply_text(f"Deleted all {count} rule(s).")
         return
     try:
-        rule_ids = list(dict.fromkeys(int(arg) for arg in args))
-        if any(rule_id <= 0 for rule_id in rule_ids):
+        positions = list(dict.fromkeys(int(arg) for arg in args))
+        if any(position <= 0 for position in positions):
             raise ValueError
     except ValueError:
-        await update.effective_message.reply_text("Usage: /ruledel <positive id1> [id2 ...] | /ruledel all")
+        await update.effective_message.reply_text("Usage: /ruledel <positive number1> [number2 ...] | /ruledel all")
         return
     conn = get_connection()
     try:
         with conn:
-            placeholders = ",".join("?" for _ in rule_ids)
-            found = {row[0] for row in conn.execute(
-                f"SELECT id FROM support_rules WHERE id IN ({placeholders})", rule_ids).fetchall()}
-            conn.execute(f"DELETE FROM support_rules WHERE id IN ({placeholders})", rule_ids)
+            ordered = conn.execute("SELECT id FROM support_rules ORDER BY id").fetchall()
+            rule_ids = [ordered[position - 1][0] for position in positions if position <= len(ordered)]
+            for rule_id in rule_ids:
+                conn.execute("DELETE FROM support_rules WHERE id=?", (rule_id,))
     finally:
         conn.close()
-    deleted = len(found)
-    missing = [str(rule_id) for rule_id in rule_ids if rule_id not in found]
+    deleted = len(rule_ids)
+    missing = [str(position) for position in positions if position > len(ordered)]
     response = f"Deleted {deleted} rule(s)."
     if missing:
-        response += " Unknown ID(s): " + ", ".join(missing) + "."
+        response += " Unknown rule number(s): " + ", ".join(missing) + "."
     await update.effective_message.reply_text(response)
 
 
 async def threshold(update, context):
     if not is_authorized(update):
         return
+    args = context.args or []
+    if len(args) == 1 and args[0].lower() == "literal":
+        conn = get_connection()
+        try:
+            with conn:
+                conn.execute("INSERT INTO support_settings(setting,value) VALUES ('threshold','literal') "
+                             "ON CONFLICT(setting) DO UPDATE SET value='literal'")
+        finally:
+            conn.close()
+        await update.effective_message.reply_text(
+            "Literal mode enabled. Any enabled rule match can alert, including topic and detail rules. "
+            "Exclusions still block alerts, and resolved issues stay suppressed. "
+            "Use /threshold 3 (or another score) to return to scored mode.")
+        return
     try:
-        value = int((context.args or [""])[0])
+        if len(args) != 1:
+            raise ValueError
+        value = int(args[0])
         if not 1 <= value <= 100:
             raise ValueError
     except ValueError:
-        await update.effective_message.reply_text("Usage: /threshold <score 1-100>")
+        await update.effective_message.reply_text("Usage: /threshold <score 1-100> | /threshold literal")
         return
     conn = get_connection()
     try:
@@ -639,7 +773,8 @@ async def button_handler(update, context):
         if action == "connect":
             logger.warning("Telegram Connect Discord button denied: private administrator chat required.")
         return
-    if not action.startswith(("feedback:", "rulebulk:")):
+    if not action.startswith(("feedback:", "rulebulk:")) and action not in {
+            "rules:add", "rules:edit", "rules:delete"}:
         await update.callback_query.answer()
     if action.startswith("rulebulk:"):
         state = context.user_data.get("bulk_ruleadd")
@@ -688,6 +823,23 @@ async def button_handler(update, context):
             conn.close()
         await update.callback_query.answer("Feedback saved. Thanks!")
         await update.callback_query.edit_message_reply_markup(reply_markup=None)
+    elif action in {"rules:add", "rules:edit", "rules:delete"}:
+        if context.user_data.get("discord_setup"):
+            await update.callback_query.answer("Finish or cancel Discord setup first.", show_alert=True)
+            return
+        steps = {"rules:add": "add_definition", "rules:edit": "edit_number",
+                 "rules:delete": "delete_number"}
+        prompts = {
+            "rules:add": "Send a rule as `<category> <weight> <phrase>`, for example `problem 2 transaction stuck`. "
+                         "You may also send `exclude <phrase>`. Use /cancel to stop.",
+            "rules:edit": "Send the current rule number shown in /rules that you want to edit. Use /cancel to stop.",
+            "rules:delete": "Send the current rule number shown in /rules that you want to delete. Use /cancel to stop.",
+        }
+        context.user_data["rule_manage"] = {
+            "step": steps[action], "expires": time.monotonic() + RULE_MANAGE_TTL,
+        }
+        await update.callback_query.answer()
+        await update.effective_message.reply_text(prompts[action])
     elif action == "connect":
         await connect(update, context)
     elif action == "addtoken":
@@ -778,6 +930,8 @@ async def button_handler(update, context):
 
 async def setup_message(update, context):
     if not is_authorized(update):
+        return
+    if await handle_rule_management_message(update, context, update.effective_message.text or ""):
         return
     if await accept_bulk_rule_paste(update, context, update.effective_message.text or ""):
         return
