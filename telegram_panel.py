@@ -15,6 +15,7 @@ from telegram.ext import CommandHandler, CallbackQueryHandler, MessageHandler, f
 from discord_session import DiscordConnectionError, login_request
 from delivery import chunks
 from database import get_connection
+from support_learning import match_signature
 
 SETUP_TTL = 300
 BULK_RULE_LIMIT = 100
@@ -642,13 +643,16 @@ async def feedback(update, context):
     finally:
         conn.close()
     if not rows:
-        await update.effective_message.reply_text("No alert feedback yet. New alerts include Useful issue and Not an issue buttons.")
+        await update.effective_message.reply_text(
+            "No alert feedback yet. New alerts include Useful issue and Not an issue buttons. "
+            "IssueScan uses those votes to adjust future matching.")
         return
     noisy = Counter(phrase.strip() for label, matches in labeled_matches if label == "noise"
                     for phrase in (matches or "").split(",") if phrase.strip())
     useful = Counter(phrase.strip() for label, matches in labeled_matches if label == "useful"
                      for phrase in (matches or "").split(",") if phrase.strip())
-    lines = ["Recent alert feedback:"]
+    lines = ["Recent alert feedback:",
+             "Votes automatically adjust future matching for the same matched-rule combinations."]
     if noisy:
         lines.append("Most common phrases in ‘Not an issue’ labels: " +
                      ", ".join(f"{phrase} ({count})" for phrase, count in noisy.most_common(5)))
@@ -812,16 +816,35 @@ async def button_handler(update, context):
         conn = get_connection()
         try:
             with conn:
-                exists = conn.execute("SELECT 1 FROM support_alerts WHERE message_id=?", (message_id,)).fetchone()
-                if not exists:
+                alert = conn.execute("SELECT match_signature,matched FROM support_alerts WHERE message_id=?",
+                                     (message_id,)).fetchone()
+                if not alert:
                     await update.callback_query.answer("This alert is no longer available.", show_alert=True)
                     return
+                signature = alert[0] or match_signature(
+                    phrase.strip() for phrase in (alert[1] or "").split(",") if phrase.strip())
+                previous = conn.execute("SELECT feedback FROM support_feedback WHERE message_id=?",
+                                        (message_id,)).fetchone()
+                if previous and previous[0] == value:
+                    await update.callback_query.answer("Feedback already saved.")
+                    return
+                if signature:
+                    conn.execute("INSERT OR IGNORE INTO support_learning_patterns "
+                                 "(match_signature,useful_count,noise_count,updated_at) VALUES (?,0,0,?)",
+                                 (signature, time.time()))
+                    if previous:
+                        old_column = "useful_count" if previous[0] == "useful" else "noise_count"
+                        conn.execute(f"UPDATE support_learning_patterns SET {old_column}=MAX(0,{old_column}-1) "
+                                     "WHERE match_signature=?", (signature,))
+                    new_column = "useful_count" if value == "useful" else "noise_count"
+                    conn.execute(f"UPDATE support_learning_patterns SET {new_column}={new_column}+1,updated_at=? "
+                                 "WHERE match_signature=?", (time.time(), signature))
                 conn.execute("""INSERT INTO support_feedback(message_id,feedback,created_at) VALUES(?,?,?)
                     ON CONFLICT(message_id) DO UPDATE SET feedback=excluded.feedback,created_at=excluded.created_at""",
                     (message_id, value, time.time()))
         finally:
             conn.close()
-        await update.callback_query.answer("Feedback saved. Thanks!")
+        await update.callback_query.answer("Feedback saved. IssueScan will use it to tune future matching.")
         await update.callback_query.edit_message_reply_markup(reply_markup=None)
     elif action in {"rules:add", "rules:edit", "rules:delete"}:
         if context.user_data.get("discord_setup"):

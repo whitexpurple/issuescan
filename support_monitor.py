@@ -9,6 +9,7 @@ from collections import deque
 
 from database import get_connection
 from delivery import TelegramNotification
+from support_learning import match_signature
 
 logger = logging.getLogger("support-monitor")
 MAX_EXCERPT = 280
@@ -132,9 +133,18 @@ class SupportMonitor:
                 score = max(threshold, prior_issue["score"])
                 matches = prior_issue["matches"]
             recent.append({"at": now, "type": issue_type, "score": score, "matches": matches})
+            signature = match_signature(row[1] for row in matches)
+            learned = (conn.execute("SELECT useful_count,noise_count FROM support_learning_patterns "
+                                    "WHERE match_signature=?", (signature,)).fetchone()
+                       if signature else None)
+            useful_votes, noise_votes = learned or (0, 0)
+            feedback_delta = max(-2, min(2, useful_votes - noise_votes))
+            score += feedback_delta
             scored_alert = (score >= threshold
                             and issue_type in ("unresolved problem", "help request"))
-            literal_alert = threshold_mode == "literal" and bool(matches) and issue_type != "resolved issue"
+            repeatedly_noisy = noise_votes - useful_votes >= 2
+            literal_alert = (threshold_mode == "literal" and bool(matches)
+                             and issue_type != "resolved issue" and not repeatedly_noisy)
             if not (scored_alert or literal_alert):
                 return False
             message_id = str(message["id"])
@@ -166,10 +176,10 @@ class SupportMonitor:
             with conn:
                 cursor = conn.execute("""INSERT OR IGNORE INTO support_alerts
                     (message_id,account_id,guild_id,channel_id,author_id,score,matched,excerpt,created_at,
-                     guild_name,channel_name,author_name,message_at,issue_type)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                     guild_name,channel_name,author_name,message_at,issue_type,match_signature)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (message_id, account_id, guild_id, channel_id, author_id, score, matched, excerpt, now,
-                     guild_name, channel_name, author_name, message_at, issue_type))
+                     guild_name, channel_name, author_name, message_at, issue_type, signature))
                 if not cursor.rowcount:
                     return False
                 self.outbox.insert(conn, text, f"support:{message_id}", entities=entities,

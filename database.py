@@ -196,11 +196,15 @@ def init_db():
                 matched TEXT NOT NULL, excerpt TEXT NOT NULL, created_at REAL NOT NULL,
                 guild_name TEXT NOT NULL DEFAULT '', channel_name TEXT NOT NULL DEFAULT '',
                 author_name TEXT NOT NULL DEFAULT '', message_at REAL NOT NULL DEFAULT 0,
-                issue_type TEXT NOT NULL DEFAULT 'unresolved problem'
+                issue_type TEXT NOT NULL DEFAULT 'unresolved problem', match_signature TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS support_feedback (
                 message_id TEXT PRIMARY KEY, feedback TEXT NOT NULL,
                 created_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS support_learning_patterns (
+                match_signature TEXT PRIMARY KEY, useful_count INTEGER NOT NULL DEFAULT 0,
+                noise_count INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL
             );
             CREATE INDEX IF NOT EXISTS support_alerts_created ON support_alerts(created_at);
             CREATE TABLE IF NOT EXISTS support_activity (
@@ -224,6 +228,8 @@ def init_db():
             conn.execute("ALTER TABLE support_alerts ADD COLUMN message_at REAL NOT NULL DEFAULT 0")
         if "issue_type" not in alert_columns:
             conn.execute("ALTER TABLE support_alerts ADD COLUMN issue_type TEXT NOT NULL DEFAULT 'unresolved problem'")
+        if "match_signature" not in alert_columns:
+            conn.execute("ALTER TABLE support_alerts ADD COLUMN match_signature TEXT NOT NULL DEFAULT ''")
 
         rule_columns = {row[1] for row in conn.execute("PRAGMA table_info(support_rules)")}
         if "category" not in rule_columns:
