@@ -15,7 +15,8 @@ from telegram.ext import CommandHandler, CallbackQueryHandler, MessageHandler, f
 from discord_session import DiscordConnectionError, login_request
 from delivery import chunks
 from database import get_connection
-from support_learning import match_signature
+from ai_classifier import configured_api_key
+from support_feedback import BUTTON_TTL_SECONDS, feedback_markup, save_feedback
 
 SETUP_TTL = 300
 BULK_RULE_LIMIT = 100
@@ -509,7 +510,7 @@ async def threshold(update, context):
             conn.close()
         await update.effective_message.reply_text(
             "Literal mode enabled. Any enabled rule match is eligible to alert, including topic and detail rules. "
-            "If Gemini is enabled, it still classifies messages and applies its confidence threshold. "
+            "If AI is enabled, it still classifies messages and applies its confidence threshold. "
             "Exclusions still block alerts, and resolved issues stay suppressed. "
             "Use /threshold 3 (or another score) to return to scored mode.")
         return
@@ -544,19 +545,18 @@ async def ai(update, context):
                        .fetchone() or ("off",))[0].lower() == "on"
             confidence = (conn.execute("SELECT value FROM support_settings WHERE setting='ai_confidence'")
                           .fetchone() or ("0.75",))[0]
-            configured = bool(os.getenv("GEMINI_API_KEY", "").strip())
-            model = os.getenv("GEMINI_MODEL", "gemini-decision-2").strip()
+            configured = bool(configured_api_key())
             state = "enabled" if enabled else "disabled"
             readiness = "API key configured" if configured else "API key missing"
             await update.effective_message.reply_text(
-                f"Gemini classifier: {state}\n{readiness}\nModel: {model}\n"
+                f"AI classifier: {state}\n{readiness}\n"
                 f"Minimum confidence: {float(confidence):.0%}\n"
-                "When enabled, Gemini verifies rule matches and related follow-ups; exclusions block alerts.")
+                "When enabled, AI verifies rule matches and related follow-ups; exclusions block alerts.")
             return
         if action in ("on", "off") and len(args) == 1:
-            if action == "on" and not os.getenv("GEMINI_API_KEY", "").strip():
+            if action == "on" and not configured_api_key():
                 await update.effective_message.reply_text(
-                    "Gemini cannot be enabled yet. Add GEMINI_API_KEY to .env and restart IssueScan, "
+                    "AI cannot be enabled yet. Add AI_API_KEY to .env and restart IssueScan, "
                     "then use /ai on.")
                 return
             with conn:
@@ -564,12 +564,12 @@ async def ai(update, context):
                              "ON CONFLICT(setting) DO UPDATE SET value=excluded.value", (action,))
             if action == "on":
                 await update.effective_message.reply_text(
-                    "Gemini classifier enabled. Rule matches and related follow-ups will be verified. "
-                    "Messages without a match or related context are not sent to Gemini. Exclusions block alerts; "
+                    "AI classifier enabled. Rule matches and related follow-ups will be verified. "
+                    "Messages without a match or related context are not sent to AI. Exclusions block alerts; "
                     "only confident unresolved problems and help requests will be sent to Telegram.")
             else:
                 await update.effective_message.reply_text(
-                    "Gemini classifier disabled. IssueScan is using its existing rule and score behavior.")
+                    "AI classifier disabled. IssueScan is using its existing rule and score behavior.")
             return
         if action == "confidence" and len(args) == 2:
             value = float(args[1])
@@ -579,7 +579,7 @@ async def ai(update, context):
                 conn.execute("INSERT INTO support_settings(setting,value) VALUES ('ai_confidence',?) "
                              "ON CONFLICT(setting) DO UPDATE SET value=excluded.value", (str(value),))
             await update.effective_message.reply_text(
-                f"Gemini minimum confidence set to {value:.0%}. Lower values send more alerts; higher values are stricter.")
+                f"AI minimum confidence set to {value:.0%}. Lower values send more alerts; higher values are stricter.")
             return
         raise ValueError
     except ValueError:
@@ -654,7 +654,8 @@ async def report(update, context):
     total_issues = sum(issue_counts.values())
     lines = [f"IssueScan activity report · last {hours} hours",
              f"Messages checked: {total_messages} · Active servers: {len(activity)} · Likely issues: {total_issues}",
-             f"Alert feedback: {feedback_counts.get('useful', 0)} useful · {feedback_counts.get('noise', 0)} not an issue"]
+             f"Alert feedback: {feedback_counts.get('useful', 0)} useful · "
+             f"{feedback_counts.get('noise', 0)} not an issue · {feedback_counts.get('spam', 0)} spam"]
     if activity:
         lines.append("\nActive servers:")
         for guild_id, count, _last_seen in activity[:20]:
@@ -830,6 +831,40 @@ async def server_account_picker(update, context):
         update, "Choose a Discord account to view its servers:", InlineKeyboardMarkup(keyboard))
 
 
+def feedback_keyboard(message_id):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(button["text"], callback_data=button["callback_data"]) for button in row]
+        for row in feedback_markup(message_id)
+    ])
+
+
+async def remove_feedback_buttons(query):
+    message = getattr(query, "message", None)
+    chat_id = getattr(message, "chat_id", None)
+    telegram_id = getattr(message, "message_id", None)
+    if chat_id is not None and telegram_id is not None:
+        conn = get_connection()
+        try:
+            with conn:
+                conn.execute("UPDATE feedback_buttons SET expires_at=0,next_attempt=0 "
+                             "WHERE chat_id=? AND telegram_message_id=?", (str(chat_id), telegram_id))
+        finally:
+            conn.close()
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except TelegramError:
+        logger.warning("Could not remove feedback buttons.")
+        return
+    if chat_id is not None and telegram_id is not None:
+        conn = get_connection()
+        try:
+            with conn:
+                conn.execute("DELETE FROM feedback_buttons WHERE chat_id=? AND telegram_message_id=?",
+                             (str(chat_id), telegram_id))
+        finally:
+            conn.close()
+
+
 async def button_handler(update, context):
     action = update.callback_query.data
     if not is_authorized(update):
@@ -870,42 +905,46 @@ async def button_handler(update, context):
         await update.callback_query.edit_message_text(f"Saved or updated {count} rules.")
     elif action.startswith("feedback:"):
         parts = action.split(":", 2)
-        if len(parts) != 3 or parts[1] not in ("useful", "noise"):
+        if len(parts) != 3 or parts[1] not in ("useful", "noise", "spam", "spamconfirm", "spamcancel"):
+            await update.callback_query.answer("Invalid feedback button.", show_alert=True)
             return
         _, value, message_id = parts
+        message = getattr(update.callback_query, "message", None)
+        sent_at = getattr(message, "date", None)
+        if sent_at and time.time() >= sent_at.timestamp() + BUTTON_TTL_SECONDS:
+            await update.callback_query.answer("Feedback buttons expired.", show_alert=True)
+            await remove_feedback_buttons(update.callback_query)
+            return
+        if value == "spam":
+            await update.callback_query.answer("Confirm before marking this message as spam.")
+            await update.callback_query.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("Confirm spam", callback_data=f"feedback:spamconfirm:{message_id}"),
+                InlineKeyboardButton("Cancel", callback_data=f"feedback:spamcancel:{message_id}"),
+            ]]))
+            return
+        if value == "spamcancel":
+            await update.callback_query.answer("Spam marking cancelled.")
+            await update.callback_query.edit_message_reply_markup(reply_markup=feedback_keyboard(message_id))
+            return
+        if value == "spamconfirm":
+            value = "spam"
         conn = get_connection()
         try:
-            with conn:
-                alert = conn.execute("SELECT match_signature,matched FROM support_alerts WHERE message_id=?",
-                                     (message_id,)).fetchone()
-                if not alert:
-                    await update.callback_query.answer("This alert is no longer available.", show_alert=True)
-                    return
-                signature = alert[0] or match_signature(
-                    phrase.strip() for phrase in (alert[1] or "").split(",") if phrase.strip())
-                previous = conn.execute("SELECT feedback FROM support_feedback WHERE message_id=?",
-                                        (message_id,)).fetchone()
-                if previous and previous[0] == value:
-                    await update.callback_query.answer("Feedback already saved.")
-                    return
-                if signature:
-                    conn.execute("INSERT OR IGNORE INTO support_learning_patterns "
-                                 "(match_signature,useful_count,noise_count,updated_at) VALUES (?,0,0,?)",
-                                 (signature, time.time()))
-                    if previous:
-                        old_column = "useful_count" if previous[0] == "useful" else "noise_count"
-                        conn.execute(f"UPDATE support_learning_patterns SET {old_column}=MAX(0,{old_column}-1) "
-                                     "WHERE match_signature=?", (signature,))
-                    new_column = "useful_count" if value == "useful" else "noise_count"
-                    conn.execute(f"UPDATE support_learning_patterns SET {new_column}={new_column}+1,updated_at=? "
-                                 "WHERE match_signature=?", (time.time(), signature))
-                conn.execute("""INSERT INTO support_feedback(message_id,feedback,created_at) VALUES(?,?,?)
-                    ON CONFLICT(message_id) DO UPDATE SET feedback=excluded.feedback,created_at=excluded.created_at""",
-                    (message_id, value, time.time()))
+            result = save_feedback(conn, message_id, value)
         finally:
             conn.close()
-        await update.callback_query.answer("Feedback saved. IssueScan will use it to tune future matching.")
-        await update.callback_query.edit_message_reply_markup(reply_markup=None)
+        if result == "missing":
+            await update.callback_query.answer("This alert is no longer available.", show_alert=True)
+            return
+        try:
+            await update.callback_query.answer(
+                "Feedback already saved." if result == "unchanged" else
+                "Spam saved; this older alert cannot filter repeats." if result == "saved_spam_no_pattern" else
+                "Spam saved. Matching repeats from this user will be hidden for 7 days." if value == "spam" else
+                "Feedback saved.")
+        except TelegramError:
+            logger.warning("Could not acknowledge feedback callback.")
+        await remove_feedback_buttons(update.callback_query)
     elif action in {"rules:add", "rules:edit", "rules:delete"}:
         if context.user_data.get("discord_setup"):
             await update.callback_query.answer("Finish or cancel Discord setup first.", show_alert=True)

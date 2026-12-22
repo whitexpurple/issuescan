@@ -136,6 +136,11 @@ def init_db():
                 next_attempt REAL NOT NULL DEFAULT 0,
                 delivered_at REAL, last_error TEXT, entities TEXT, reply_markup TEXT
             );
+            CREATE TABLE IF NOT EXISTS feedback_buttons (
+                chat_id TEXT NOT NULL, telegram_message_id INTEGER NOT NULL,
+                expires_at REAL NOT NULL, next_attempt REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY(chat_id, telegram_message_id)
+            );
             CREATE INDEX IF NOT EXISTS outbox_pending ON notification_outbox(chat_id, delivered_at, id);
             CREATE TABLE IF NOT EXISTS notification_preferences (
                 notification_type TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1
@@ -196,7 +201,8 @@ def init_db():
                 matched TEXT NOT NULL, excerpt TEXT NOT NULL, created_at REAL NOT NULL,
                 guild_name TEXT NOT NULL DEFAULT '', channel_name TEXT NOT NULL DEFAULT '',
                 author_name TEXT NOT NULL DEFAULT '', message_at REAL NOT NULL DEFAULT 0,
-                issue_type TEXT NOT NULL DEFAULT 'unresolved problem', match_signature TEXT NOT NULL DEFAULT ''
+                issue_type TEXT NOT NULL DEFAULT 'unresolved problem', match_signature TEXT NOT NULL DEFAULT '',
+                content_signature TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS support_feedback (
                 message_id TEXT PRIMARY KEY, feedback TEXT NOT NULL,
@@ -205,6 +211,10 @@ def init_db():
             CREATE TABLE IF NOT EXISTS support_learning_patterns (
                 match_signature TEXT PRIMARY KEY, useful_count INTEGER NOT NULL DEFAULT 0,
                 noise_count INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS support_spam_patterns (
+                guild_id TEXT NOT NULL, author_id TEXT NOT NULL, content_signature TEXT NOT NULL,
+                expires_at REAL NOT NULL, PRIMARY KEY(guild_id,author_id,content_signature)
             );
             CREATE INDEX IF NOT EXISTS support_alerts_created ON support_alerts(created_at);
             CREATE TABLE IF NOT EXISTS support_activity (
@@ -230,6 +240,8 @@ def init_db():
             conn.execute("ALTER TABLE support_alerts ADD COLUMN issue_type TEXT NOT NULL DEFAULT 'unresolved problem'")
         if "match_signature" not in alert_columns:
             conn.execute("ALTER TABLE support_alerts ADD COLUMN match_signature TEXT NOT NULL DEFAULT ''")
+        if "content_signature" not in alert_columns:
+            conn.execute("ALTER TABLE support_alerts ADD COLUMN content_signature TEXT NOT NULL DEFAULT ''")
 
         rule_columns = {row[1] for row in conn.execute("PRAGMA table_info(support_rules)")}
         if "category" not in rule_columns:

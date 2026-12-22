@@ -1,4 +1,4 @@
-"""Classify rule-selected Discord messages with Gemini Decisions."""
+"""Classify rule-selected Discord messages with the configured AI service."""
 
 import json
 import os
@@ -22,10 +22,17 @@ CRITERIA = {
 }
 
 
-class GeminiClassifier:
+def configured_api_key():
+    # Keep existing installations working with their previous environment setting.
+    return (os.getenv("AI_API_KEY", "").strip()
+            or os.getenv("GEMINI_API_KEY", "").strip())
+
+
+class AIClassifier:
     def __init__(self, api_key=None, model=None, timeout=8.0):
-        self.api_key = api_key or os.getenv("GEMINI_API_KEY", "").strip()
-        self.model = model or os.getenv("GEMINI_MODEL", "gemini-decision-2").strip()
+        self.api_key = api_key or configured_api_key()
+        self.model = (model or os.getenv("AI_MODEL", "").strip()
+                      or os.getenv("GEMINI_MODEL", "").strip() or "gemini-decision-2")
         self.timeout = timeout
 
     @property
@@ -34,7 +41,7 @@ class GeminiClassifier:
 
     async def classify(self, content, context=(), matched_phrases=()):
         if not self.configured:
-            raise RuntimeError("GEMINI_API_KEY is not configured")
+            raise RuntimeError("AI_API_KEY is not configured")
         data = {
             "current_message": str(content)[:2000],
             "related_context": [str(item)[:800] for item in context][-3:],
@@ -65,11 +72,11 @@ class GeminiClassifier:
         answer = response.json().get("answers", {}).get("issue_type", {})
         issue_type = answer.get("choice")
         if answer.get("type") != "choice" or issue_type not in ISSUE_TYPE_LABELS:
-            raise ValueError("Gemini returned an unsupported classification")
+            raise ValueError("AI returned an unsupported classification")
         try:
             confidence = float(answer["confidence"])
         except (KeyError, TypeError, ValueError):
-            raise ValueError("Gemini returned an invalid confidence") from None
+            raise ValueError("AI returned an invalid confidence") from None
         if not 0 <= confidence <= 1:
-            raise ValueError("Gemini confidence must be between 0 and 1")
+            raise ValueError("AI confidence must be between 0 and 1")
         return {"type": issue_type, "confidence": confidence}

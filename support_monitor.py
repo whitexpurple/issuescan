@@ -7,10 +7,11 @@ import time
 import unicodedata
 from collections import deque
 
-from gemini_classifier import GeminiClassifier, ISSUE_TYPE_LABELS
+from ai_classifier import AIClassifier, ISSUE_TYPE_LABELS
 from database import get_connection
 from delivery import TelegramNotification
 from support_learning import match_signature
+from support_feedback import content_signature, feedback_markup, is_spam_repeat
 
 logger = logging.getLogger("support-monitor")
 MAX_EXCERPT = 280
@@ -25,7 +26,7 @@ FOLLOWUP_PATTERN = re.compile(
 class SupportMonitor:
     def __init__(self, client, outbox, account_name="Discord account"):
         self.client, self.outbox, self.account_name = client, outbox, account_name
-        self.gemini = GeminiClassifier()
+        self.ai = AIClassifier()
         self.last_error = None
         self.scanned_messages = 0
         self.alert_count = 0
@@ -123,6 +124,10 @@ class SupportMonitor:
             self._prune_context(now)
             if not content or author.get("bot"):
                 return False
+            author_id = str(author.get("id") or "unknown")
+            content_hash = content_signature(content)
+            if author_id != "unknown" and is_spam_repeat(conn, guild_id, author_id, content_hash, now):
+                return False
             rules, threshold, threshold_mode = self.rules(conn)
             score, matches, issue_type = self.match(content, rules, threshold)
             folded = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", content)
@@ -159,20 +164,20 @@ class SupportMonitor:
             ai_result = None
             ai_failed = False
             if ai_enabled and matches and not is_excluded:
-                if not self.gemini.configured:
-                    self.last_error = "Gemini is enabled but GEMINI_API_KEY is not configured"
+                if not self.ai.configured:
+                    self.last_error = "AI is enabled but AI_API_KEY is not configured"
                     ai_failed = True
                 else:
                     # Only send context when a follow-up refers to a rule-matched issue.
                     context_messages = [prior_issue["content"]] if used_context else []
                     try:
-                        ai_result = await self.gemini.classify(
+                        ai_result = await self.ai.classify(
                             content, context_messages, [row[1] for row in matches])
                         self.last_error = None
                         issue_type = ISSUE_TYPE_LABELS[ai_result["type"]]
                     except Exception as error:
-                        self.last_error = f"Gemini classification failed: {type(error).__name__}"
-                        logger.warning("Gemini classification failed; alert skipped (%s).",
+                        self.last_error = f"AI classification failed: {type(error).__name__}"
+                        logger.warning("AI classification failed; alert skipped (%s).",
                                        type(error).__name__)
                         ai_failed = True
             learned = (conn.execute("SELECT useful_count,noise_count FROM support_learning_patterns "
@@ -201,7 +206,6 @@ class SupportMonitor:
             if not (scored_alert or literal_alert):
                 return False
             message_id = str(message["id"])
-            author_id = str(author.get("id") or "unknown")
             excerpt = re.sub(r"\s+", " ", content)
             if len(excerpt) > MAX_EXCERPT:
                 excerpt = excerpt[:MAX_EXCERPT - 1].rstrip() + "…"
@@ -231,17 +235,14 @@ class SupportMonitor:
             with conn:
                 cursor = conn.execute("""INSERT OR IGNORE INTO support_alerts
                     (message_id,account_id,guild_id,channel_id,author_id,score,matched,excerpt,created_at,
-                     guild_name,channel_name,author_name,message_at,issue_type,match_signature)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                     guild_name,channel_name,author_name,message_at,issue_type,match_signature,content_signature)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (message_id, account_id, guild_id, channel_id, author_id, score, matched, excerpt, now,
-                     guild_name, channel_name, author_name, message_at, issue_type, signature))
+                     guild_name, channel_name, author_name, message_at, issue_type, signature, content_hash))
                 if not cursor.rowcount:
                     return False
                 self.outbox.insert(conn, text, f"support:{message_id}", entities=entities,
-                                   notification_type="support", reply_markup=[[
-                                       {"text": "Useful issue", "callback_data": f"feedback:useful:{message_id}"},
-                                       {"text": "Not an issue", "callback_data": f"feedback:noise:{message_id}"},
-                                   ]])
+                                   notification_type="support", reply_markup=feedback_markup(message_id))
             self.alert_count += 1
             self.outbox.wake.set()
             return True

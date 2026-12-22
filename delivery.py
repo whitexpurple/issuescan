@@ -7,8 +7,9 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
-from telegram.error import RetryAfter
+from telegram.error import BadRequest, Forbidden, RetryAfter
 from database import get_connection
+from support_feedback import BUTTON_TTL_SECONDS
 
 logger = logging.getLogger(__name__)
 
@@ -157,13 +158,13 @@ class NotificationOutbox:
     async def deliver_once(self):
         conn = get_connection()
         try:
-            row = conn.execute("""SELECT id, text, entities, attempts, next_attempt, reply_markup FROM notification_outbox
+            row = conn.execute("""SELECT id, text, entities, attempts, next_attempt, reply_markup, notification_type FROM notification_outbox
                 WHERE delivered_at IS NULL AND chat_id=? ORDER BY id LIMIT 1""", (self.chat_id,)).fetchone()
         finally:
             conn.close()
         if not row or row[4] > time.time():
             return False
-        row_id, text, raw_entities, attempts, _, raw_markup = row
+        row_id, text, raw_entities, attempts, _, raw_markup, notification_type = row
         entities = [MessageEntity(**entity) for entity in json.loads(raw_entities)] if raw_entities else None
         keyboard = None
         if raw_markup:
@@ -174,9 +175,8 @@ class NotificationOutbox:
         try:
             await self.limiter.wait_if_needed()
             preview_option = {"disable_web_page_preview": True}
-            await self.bot.send_message(chat_id=self.chat_id, text=text, entities=entities,
-                                        reply_markup=keyboard,
-                                        **preview_option)
+            sent = await self.bot.send_message(chat_id=self.chat_id, text=text, entities=entities,
+                                               reply_markup=keyboard, **preview_option)
         except Exception as error:
             delay = min(300, 2 ** min(attempts + 1, 8))
             if isinstance(error, RetryAfter):
@@ -197,15 +197,53 @@ class NotificationOutbox:
             with conn:
                 conn.execute("UPDATE notification_outbox SET delivered_at=?, text='', entities=NULL WHERE id=?",
                              (time.time(), row_id))
+                if raw_markup and notification_type == "support":
+                    conn.execute("""INSERT OR REPLACE INTO feedback_buttons
+                        (chat_id,telegram_message_id,expires_at,next_attempt) VALUES (?,?,?,0)""",
+                        (self.chat_id, sent.message_id, time.time() + BUTTON_TTL_SECONDS))
         finally:
             conn.close()
         self.last_success, self.last_error = time.time(), None
         return True
 
+    async def expire_buttons_once(self):
+        conn = get_connection()
+        try:
+            row = conn.execute("""SELECT telegram_message_id FROM feedback_buttons
+                WHERE chat_id=? AND expires_at<=? AND next_attempt<=? ORDER BY expires_at LIMIT 1""",
+                (self.chat_id, time.time(), time.time())).fetchone()
+        finally:
+            conn.close()
+        if not row:
+            return
+        message_id = row[0]
+        retry = False
+        try:
+            await self.limiter.wait_if_needed()
+            await self.bot.edit_message_reply_markup(chat_id=self.chat_id, message_id=message_id, reply_markup=None)
+        except (BadRequest, Forbidden):
+            # Already removed, deleted, or no longer editable.
+            pass
+        except Exception as error:
+            retry = True
+            logger.warning("Feedback button removal postponed: %s", type(error).__name__)
+        conn = get_connection()
+        try:
+            with conn:
+                if retry:
+                    conn.execute("UPDATE feedback_buttons SET next_attempt=? WHERE chat_id=? AND telegram_message_id=?",
+                                 (time.time() + 60, self.chat_id, message_id))
+                else:
+                    conn.execute("DELETE FROM feedback_buttons WHERE chat_id=? AND telegram_message_id=?",
+                                 (self.chat_id, message_id))
+        finally:
+            conn.close()
+
     async def run(self):
         while True:
             self.wake.clear()
             try:
+                await self.expire_buttons_once()
                 if await self.deliver_once():
                     continue
             except Exception as error:
