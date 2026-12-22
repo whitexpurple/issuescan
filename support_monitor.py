@@ -7,6 +7,7 @@ import time
 import unicodedata
 from collections import deque
 
+from gemini_classifier import GeminiClassifier, ISSUE_TYPE_LABELS
 from database import get_connection
 from delivery import TelegramNotification
 from support_learning import match_signature
@@ -24,6 +25,7 @@ FOLLOWUP_PATTERN = re.compile(
 class SupportMonitor:
     def __init__(self, client, outbox, account_name="Discord account"):
         self.client, self.outbox, self.account_name = client, outbox, account_name
+        self.gemini = GeminiClassifier()
         self.last_error = None
         self.scanned_messages = 0
         self.alert_count = 0
@@ -116,35 +118,86 @@ class SupportMonitor:
                         VALUES (?,?,?,1,?) ON CONFLICT(account_id,guild_id,bucket_start)
                         DO UPDATE SET message_count=message_count+1,last_message_at=excluded.last_message_at""",
                         (account_id, guild_id, bucket, message_at))
+                else:
+                    return False
             self._prune_context(now)
-            if not content:
+            if not content or author.get("bot"):
                 return False
             rules, threshold, threshold_mode = self.rules(conn)
             score, matches, issue_type = self.match(content, rules, threshold)
+            folded = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", content)
+                            .replace("’", "'").replace("‘", "'").casefold())
+            is_excluded = any(
+                row[3] and re.search(
+                    r"(?<!\w)" + re.escape(unicodedata.normalize("NFKC", row[1])
+                                             .replace("’", "'").replace("‘", "'")
+                                             .casefold()) + r"(?!\w)", folded)
+                for row in rules
+            )
+            ai_enabled = ((conn.execute("SELECT value FROM support_settings WHERE setting='ai_classifier'")
+                           .fetchone() or ("off",))[0].lower() == "on")
+            try:
+                ai_confidence_threshold = float((conn.execute(
+                    "SELECT value FROM support_settings WHERE setting='ai_confidence'").fetchone()
+                    or ("0.75",))[0])
+            except (TypeError, ValueError):
+                ai_confidence_threshold = 0.75
+            ai_confidence_threshold = max(0.5, min(1.0, ai_confidence_threshold))
             recent = self.recent_by_channel.setdefault(channel_id, deque(maxlen=CONTEXT_MESSAGES))
             while recent and now - recent[0]["at"] > CONTEXT_SECONDS:
                 recent.popleft()
             context_match = bool(FOLLOWUP_PATTERN.search(content))
             prior_issue = next((item for item in reversed(recent)
-                                if item["type"] in ("unresolved problem", "help request")), None)
+                                if item["type"] in ("unresolved problem", "help request")
+                                and item["matches"]), None)
             used_context = bool(context_match and prior_issue)
             if used_context and issue_type not in ("unresolved problem", "help request"):
                 issue_type = "help request"
                 score = max(threshold, prior_issue["score"])
                 matches = prior_issue["matches"]
-            recent.append({"at": now, "type": issue_type, "score": score, "matches": matches})
             signature = match_signature(row[1] for row in matches)
+            ai_result = None
+            ai_failed = False
+            if ai_enabled and matches and not is_excluded:
+                if not self.gemini.configured:
+                    self.last_error = "Gemini is enabled but GEMINI_API_KEY is not configured"
+                    ai_failed = True
+                else:
+                    # Only send context when a follow-up refers to a rule-matched issue.
+                    context_messages = [prior_issue["content"]] if used_context else []
+                    try:
+                        ai_result = await self.gemini.classify(
+                            content, context_messages, [row[1] for row in matches])
+                        self.last_error = None
+                        issue_type = ISSUE_TYPE_LABELS[ai_result["type"]]
+                    except Exception as error:
+                        self.last_error = f"Gemini classification failed: {type(error).__name__}"
+                        logger.warning("Gemini classification failed; alert skipped (%s).",
+                                       type(error).__name__)
+                        ai_failed = True
             learned = (conn.execute("SELECT useful_count,noise_count FROM support_learning_patterns "
                                     "WHERE match_signature=?", (signature,)).fetchone()
                        if signature else None)
             useful_votes, noise_votes = learned or (0, 0)
             feedback_delta = max(-2, min(2, useful_votes - noise_votes))
             score += feedback_delta
-            scored_alert = (score >= threshold
-                            and issue_type in ("unresolved problem", "help request"))
-            repeatedly_noisy = noise_votes - useful_votes >= 2
-            literal_alert = (threshold_mode == "literal" and bool(matches)
-                             and issue_type != "resolved issue" and not repeatedly_noisy)
+            recent.append({"at": now, "type": issue_type, "score": score,
+                           "matches": matches, "content": content[:800]})
+            if ai_enabled:
+                # Existing feedback adjusts confidence for the same matched-rule pattern.
+                adjusted_confidence = (ai_result["confidence"] + feedback_delta * 0.05
+                                       if ai_result else 0.0)
+                adjusted_confidence = max(0.0, min(1.0, adjusted_confidence))
+                ai_alert = (not is_excluded and not ai_failed and ai_result is not None
+                            and issue_type in ("unresolved problem", "help request")
+                            and adjusted_confidence >= ai_confidence_threshold)
+                scored_alert = literal_alert = ai_alert
+            else:
+                scored_alert = (score >= threshold
+                                and issue_type in ("unresolved problem", "help request"))
+                repeatedly_noisy = noise_votes - useful_votes >= 2
+                literal_alert = (threshold_mode == "literal" and bool(matches)
+                                 and issue_type != "resolved issue" and not repeatedly_noisy)
             if not (scored_alert or literal_alert):
                 return False
             message_id = str(message["id"])
@@ -167,7 +220,9 @@ class SupportMonitor:
             notification.field("User", author_name)
             notification.field("Username", username)
             notification.field("User ID", author_id)
-            notification.field("Keywords detected", matched)
+            notification.field("Keywords detected", matched or "None")
+            if ai_result:
+                notification.field("AI confidence", f"{adjusted_confidence:.0%}")
             if used_context:
                 notification.field("Context", "Replying to a recent likely support issue")
             notification.field("Message", excerpt)

@@ -246,6 +246,8 @@ def init_db():
                          "WHERE phrase IN ('never mind','solved')")
 
         conn.execute("INSERT OR IGNORE INTO support_settings(setting,value) VALUES ('threshold','3')")
+        conn.execute("INSERT OR IGNORE INTO support_settings(setting,value) VALUES ('ai_classifier','off')")
+        conn.execute("INSERT OR IGNORE INTO support_settings(setting,value) VALUES ('ai_confidence','0.75')")
         rules_seeded = conn.execute(
             "SELECT 1 FROM support_settings WHERE setting='support_rules_seeded'"
         ).fetchone()

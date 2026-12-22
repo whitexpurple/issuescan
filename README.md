@@ -14,7 +14,7 @@ python3 -m venv .venv
 sudo python3 install_service.py
 ```
 
-Configure `TELEGRAM_TOKEN` and `TELEGRAM_CHAT_ID` in `.env`. The Telegram chat ID also identifies the sole authorized administrator. Connect Discord accounts using `/connect` or `/addtoken` in that administrator's private Telegram chat.
+Configure `TELEGRAM_TOKEN` and `TELEGRAM_CHAT_ID` in `.env` (see `.env.example`). The Telegram chat ID also identifies the sole authorized administrator. Connect Discord accounts using `/connect` or `/addtoken` in that administrator's private Telegram chat.
 
 The service installer creates or updates the `issuescan` systemd service. Use `sudo systemctl status issuescan --no-pager`, `sudo journalctl -u issuescan -f`, and `sudo systemctl restart issuescan` to manage it. Do not run two IssueScan instances against the same database.
 
@@ -33,8 +33,14 @@ The service installer creates or updates the `issuescan` systemd service. Use `s
 - `/ruledel 3 8` deletes current list positions 3 and 8; `/ruledel all` deletes every configured rule.
 - `/threshold 4` changes the score required to alert.
 - `/threshold literal` alerts on any enabled rule match, including topic and detail rules; exclusions and resolved-issue suppression still apply. Use `/threshold 3` to return to scored mode.
+- `/ai status` shows the Gemini classifier configuration; `/ai on` and `/ai off` enable or disable it.
+- `/ai confidence 0.80` sets the minimum Gemini confidence required to alert (allowed range: 0.50-1.00).
 
 Matching is case-insensitive and requires whole-word or whole-phrase boundaries. For each signal category, only its strongest matched weight contributes, so overlapping phrases do not inflate the score. Resolution weight is subtracted, and an exclusion phrase suppresses the alert. A bare topic such as `login` is informational and scores low; `can't log in` combines problem and topic signals, while a help request such as `can anyone help` adds another signal. Messages are classified as unresolved problems, help requests, informational mentions, resolved issues, or noise; scored mode alerts only on likely unresolved problems and help requests that reach the threshold. Literal mode alerts on any enabled matching rule, including topic or detail rules; exclusions and resolved issues remain suppressed.
+
+The optional Gemini Decisions classifier verifies messages selected by the local rules. IssueScan sends a new non-bot text message to Google only when it matches an enabled topic, problem, help, or detail rule, or is a recognized follow-up to a recent rule-matched issue. Exclusion rules block it. Messages with no matching rule or related follow-up are not sent. A rule match is not proof of an issue: Gemini still decides whether it is an unresolved problem or help request. For a follow-up, Gemini receives the related message from the two-minute memory window; IssueScan does not save that context as history.
+
+Set `GEMINI_API_KEY` in `.env`, optionally set `GEMINI_MODEL` (defaults to `gemini-decision-2`), restart IssueScan, then use `/ai on`. Gemini returns a category and confidence, which IssueScan uses to decide whether to alert. The AI confidence setting takes precedence over `/threshold`, including literal mode. `/ai off` returns to local rule and score behavior. Google's free tier has quotas and may use submitted content to improve its products; review its data terms before enabling it for server messages.
 
 IssueScan keeps up to six recent messages per channel in memory for two minutes. A short follow-up such as `same here` can inherit the likely-issue context from a nearby message. This context is not saved as a conversation history. Each alert has `Useful issue` and `Not an issue` buttons. Feedback adjusts future scoring for the same matched-rule combination by up to two points; in literal mode, a combination is suppressed after its negative votes exceed positive votes by at least two. This pattern-specific learning avoids changing a broad rule based on one message. Feedback labels are retained with alert metadata for 30 days, and aggregate pattern counts are stored for learning. `/feedback [1-20]` shows recent labeled examples and common phrases.
 

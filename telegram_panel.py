@@ -164,6 +164,8 @@ async def status(update, context):
             monitor = account["session"].support_monitor if account["session"] else None
             if monitor:
                 lines.append(f"Messages checked live: {monitor.scanned_messages}; support alerts: {monitor.alert_count}")
+                if monitor.last_error:
+                    lines.append(f"Classifier status: {monitor.last_error}")
         text = "\n".join(lines)
     if session.connection_error:
         text += f"\nGateway error: {session.connection_error}"
@@ -506,7 +508,8 @@ async def threshold(update, context):
         finally:
             conn.close()
         await update.effective_message.reply_text(
-            "Literal mode enabled. Any enabled rule match can alert, including topic and detail rules. "
+            "Literal mode enabled. Any enabled rule match is eligible to alert, including topic and detail rules. "
+            "If Gemini is enabled, it still classifies messages and applies its confidence threshold. "
             "Exclusions still block alerts, and resolved issues stay suppressed. "
             "Use /threshold 3 (or another score) to return to scored mode.")
         return
@@ -527,6 +530,63 @@ async def threshold(update, context):
     finally:
         conn.close()
     await update.effective_message.reply_text(f"Support alert threshold set to {value}.")
+
+
+async def ai(update, context):
+    if not is_authorized(update):
+        return
+    args = context.args or ["status"]
+    action = args[0].lower()
+    conn = get_connection()
+    try:
+        if action == "status" and len(args) == 1:
+            enabled = (conn.execute("SELECT value FROM support_settings WHERE setting='ai_classifier'")
+                       .fetchone() or ("off",))[0].lower() == "on"
+            confidence = (conn.execute("SELECT value FROM support_settings WHERE setting='ai_confidence'")
+                          .fetchone() or ("0.75",))[0]
+            configured = bool(os.getenv("GEMINI_API_KEY", "").strip())
+            model = os.getenv("GEMINI_MODEL", "gemini-decision-2").strip()
+            state = "enabled" if enabled else "disabled"
+            readiness = "API key configured" if configured else "API key missing"
+            await update.effective_message.reply_text(
+                f"Gemini classifier: {state}\n{readiness}\nModel: {model}\n"
+                f"Minimum confidence: {float(confidence):.0%}\n"
+                "When enabled, Gemini verifies rule matches and related follow-ups; exclusions block alerts.")
+            return
+        if action in ("on", "off") and len(args) == 1:
+            if action == "on" and not os.getenv("GEMINI_API_KEY", "").strip():
+                await update.effective_message.reply_text(
+                    "Gemini cannot be enabled yet. Add GEMINI_API_KEY to .env and restart IssueScan, "
+                    "then use /ai on.")
+                return
+            with conn:
+                conn.execute("INSERT INTO support_settings(setting,value) VALUES ('ai_classifier',?) "
+                             "ON CONFLICT(setting) DO UPDATE SET value=excluded.value", (action,))
+            if action == "on":
+                await update.effective_message.reply_text(
+                    "Gemini classifier enabled. Rule matches and related follow-ups will be verified. "
+                    "Messages without a match or related context are not sent to Gemini. Exclusions block alerts; "
+                    "only confident unresolved problems and help requests will be sent to Telegram.")
+            else:
+                await update.effective_message.reply_text(
+                    "Gemini classifier disabled. IssueScan is using its existing rule and score behavior.")
+            return
+        if action == "confidence" and len(args) == 2:
+            value = float(args[1])
+            if not 0.5 <= value <= 1.0:
+                raise ValueError
+            with conn:
+                conn.execute("INSERT INTO support_settings(setting,value) VALUES ('ai_confidence',?) "
+                             "ON CONFLICT(setting) DO UPDATE SET value=excluded.value", (str(value),))
+            await update.effective_message.reply_text(
+                f"Gemini minimum confidence set to {value:.0%}. Lower values send more alerts; higher values are stricter.")
+            return
+        raise ValueError
+    except ValueError:
+        await update.effective_message.reply_text(
+            "Usage: /ai [status|on|off|confidence 0.50-1.00]")
+    finally:
+        conn.close()
 
 
 async def lookback(update, context):
@@ -1089,7 +1149,8 @@ def register_handlers(application):
                              ("reconnect", reconnect),
                              ("cancel", cancel), ("status", status), ("report", report), ("feedback", feedback),
                              ("rules", rules), ("ruleadd", ruleadd), ("ruleexclude", ruleexclude),
-                             ("ruledel", ruledel), ("threshold", threshold), ("lookback", lookback),
+                             ("ruledel", ruledel), ("threshold", threshold), ("ai", ai),
+                             ("lookback", lookback),
                              ("servers", servers), ("accounts", accounts),
                              ("server", server_account_picker)):
         application.add_handler(CommandHandler(command, handler))
