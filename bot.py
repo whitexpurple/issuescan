@@ -14,6 +14,7 @@ from database import init_db
 from discord_accounts import DiscordAccounts
 from delivery import NotificationOutbox
 from health_monitor import HealthMonitor
+from rule_translations import RuleTranslator
 from server_lists import ServerLists
 from telegram_panel import register_handlers
 
@@ -79,12 +80,14 @@ async def main():
     session = DiscordAccounts(app, send, limiter, os.getenv("DISCORD_BOT_TOKEN"),
                               60)
     health_monitor = HealthMonitor(session, outbox)
+    rule_translator = RuleTranslator()
     app.bot_data["discord_session"] = session
     register_handlers(app)
     async with app:
         delivery_task = None
         server_lists_task = None
         health_monitor_task = None
+        translation_task = None
         try:
             await app.start()
             await app.updater.start_polling(bootstrap_retries=-1)
@@ -97,6 +100,7 @@ async def main():
             delivery_task = asyncio.create_task(outbox.run())
             server_lists_task = asyncio.create_task(server_lists.run())
             health_monitor_task = asyncio.create_task(health_monitor.run())
+            translation_task = asyncio.create_task(rule_translator.run())
             await asyncio.Event().wait()
         finally:
             await session.close()
@@ -112,6 +116,10 @@ async def main():
                 health_monitor_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await health_monitor_task
+            if translation_task:
+                translation_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await translation_task
             if app.updater.running:
                 await app.updater.stop()
             if app.running:

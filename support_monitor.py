@@ -6,10 +6,12 @@ import re
 import time
 import unicodedata
 from collections import deque
+from functools import lru_cache
 
 from ai_classifier import AIClassifier, ISSUE_TYPE_LABELS
 from database import get_connection
 from delivery import TelegramNotification
+from rule_translations import RuleTranslator
 from support_learning import match_signature
 from support_feedback import content_signature, feedback_markup, is_spam_repeat
 
@@ -23,10 +25,29 @@ FOLLOWUP_PATTERN = re.compile(
 )
 
 
+@lru_cache(maxsize=8192)
+def phrase_pattern(phrase):
+    phrase = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", phrase)
+                    .replace("’", "'").replace("‘", "'").casefold()).strip()
+    if not phrase:
+        return None
+    # These scripts commonly have no spaces between words.
+    unspaced = r"\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\u0e00-\u0e7f"
+    left = "" if re.match(f"[{unspaced}]", phrase[0]) else r"(?<!\w)"
+    right = "" if re.match(f"[{unspaced}]", phrase[-1]) else r"(?!\w)"
+    return re.compile(left + re.escape(phrase) + right)
+
+
+def phrase_matches(folded, phrase):
+    pattern = phrase_pattern(phrase)
+    return bool(pattern and pattern.search(folded))
+
+
 class SupportMonitor:
     def __init__(self, client, outbox, account_name="Discord account"):
         self.client, self.outbox, self.account_name = client, outbox, account_name
         self.ai = AIClassifier()
+        self.translator = RuleTranslator()
         self.last_error = None
         self.scanned_messages = 0
         self.alert_count = 0
@@ -39,12 +60,20 @@ class SupportMonitor:
         for channel_id in expired:
             del self.recent_by_channel[channel_id]
 
-    @staticmethod
-    def rules(conn=None):
+    def rules(self, conn=None):
         owned = conn is None
         conn = conn or get_connection()
         try:
             rules = conn.execute("SELECT id,phrase,weight,exclusion,category FROM support_rules WHERE enabled=1 ORDER BY id").fetchall()
+            rules = [(*row, row[1]) for row in rules]
+            if self.translator.enabled and self.translator.languages:
+                translated = conn.execute("""SELECT r.id,t.phrase,r.weight,r.exclusion,r.category,r.phrase,t.language
+                    FROM rule_translations t JOIN support_rules r
+                    ON r.id=t.rule_id AND r.phrase=t.source_phrase
+                    JOIN rule_translation_state s ON s.rule_id=r.id AND s.source_phrase=r.phrase
+                    WHERE r.enabled=1 AND s.completed=1 AND s.config_key=? ORDER BY r.id,t.language,t.phrase""",
+                    (self.translator.config_key,)).fetchall()
+                rules.extend(row[:6] for row in translated if row[6] in self.translator.languages)
             threshold = (conn.execute("SELECT value FROM support_settings WHERE setting='threshold'").fetchone() or ("3",))[0]
             mode = "literal" if str(threshold).lower() == "literal" else "scored"
             minimum = 3 if mode == "literal" else int(threshold)
@@ -57,17 +86,14 @@ class SupportMonitor:
     def match(content, rules, threshold):
         folded = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", content)
                         .replace("’", "'").replace("‘", "'").casefold())
-        matches = [row for row in rules
-                   if re.search(r"(?<!\w)" + re.escape(unicodedata.normalize("NFKC", row[1])
-                                                          .replace("’", "'").replace("‘", "'")
-                                                          .casefold()) + r"(?!\w)", folded)]
+        matches = [row for row in rules if phrase_matches(folded, row[1])]
         if any(row[3] for row in matches):
             return 0, [], "noise"
         contributions = {}
         representatives = {}
         resolution = 0
         for row in matches:
-            _rule_id, _phrase, weight, _exclusion, category = row
+            _rule_id, _phrase, weight, _exclusion, category = row[:5]
             if category == "resolution":
                 resolution = max(resolution, weight)
             else:
@@ -132,13 +158,7 @@ class SupportMonitor:
             score, matches, issue_type = self.match(content, rules, threshold)
             folded = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", content)
                             .replace("’", "'").replace("‘", "'").casefold())
-            is_excluded = any(
-                row[3] and re.search(
-                    r"(?<!\w)" + re.escape(unicodedata.normalize("NFKC", row[1])
-                                             .replace("’", "'").replace("‘", "'")
-                                             .casefold()) + r"(?!\w)", folded)
-                for row in rules
-            )
+            is_excluded = any(row[3] and phrase_matches(folded, row[1]) for row in rules)
             ai_enabled = ((conn.execute("SELECT value FROM support_settings WHERE setting='ai_classifier'")
                            .fetchone() or ("off",))[0].lower() == "on")
             try:
@@ -160,7 +180,7 @@ class SupportMonitor:
                 issue_type = "help request"
                 score = max(threshold, prior_issue["score"])
                 matches = prior_issue["matches"]
-            signature = match_signature(row[1] for row in matches)
+            signature = match_signature(row[5] if len(row) > 5 else row[1] for row in matches)
             ai_result = None
             ai_failed = False
             if ai_enabled and matches and not is_excluded:

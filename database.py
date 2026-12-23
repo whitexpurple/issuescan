@@ -195,6 +195,24 @@ def init_db():
             CREATE TABLE IF NOT EXISTS support_settings (
                 setting TEXT PRIMARY KEY, value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS rule_translations (
+                rule_id INTEGER NOT NULL, source_phrase TEXT NOT NULL,
+                language TEXT NOT NULL, phrase TEXT NOT NULL,
+                PRIMARY KEY(rule_id, source_phrase, language, phrase)
+            );
+            CREATE TABLE IF NOT EXISTS rule_translation_state (
+                rule_id INTEGER PRIMARY KEY, source_phrase TEXT NOT NULL,
+                config_key TEXT NOT NULL, next_attempt REAL NOT NULL DEFAULT 0,
+                completed INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS translation_api_requests (
+                attempted_at REAL NOT NULL, input_tokens INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS translation_api_requests_time ON translation_api_requests(attempted_at);
+            CREATE TABLE IF NOT EXISTS translation_api_budget (
+                id INTEGER PRIMARY KEY CHECK(id=1), cooldown_until REAL NOT NULL DEFAULT 0,
+                failures INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS support_alerts (
                 message_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, guild_id TEXT NOT NULL,
                 channel_id TEXT NOT NULL, author_id TEXT NOT NULL, score INTEGER NOT NULL,

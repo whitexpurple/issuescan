@@ -38,6 +38,36 @@ The service installer creates or updates the `issuescan` systemd service. Use `s
 
 Matching is case-insensitive and requires whole-word or whole-phrase boundaries. For each signal category, only its strongest matched weight contributes, so overlapping phrases do not inflate the score. Resolution weight is subtracted, and an exclusion phrase suppresses the alert. A bare topic such as `login` is informational and scores low; `can't log in` combines problem and topic signals, while a help request such as `can anyone help` adds another signal. Messages are classified as unresolved problems, help requests, informational mentions, resolved issues, or noise; scored mode alerts only on likely unresolved problems and help requests that reach the threshold. Literal mode alerts on any enabled matching rule, including topic or detail rules; exclusions and resolved issues remain suppressed.
 
+## Automatic rule translation
+
+With `AI_API_KEY` configured, a background worker translates existing enabled rules and new rules as they are added or edited. It requests a natural translation and up to one conversational variation per target language. Translations inherit the original rule's category, weight, and exclusion setting. Original rules remain unchanged.
+
+Translations are cached in `data/bot.db` and matched locally against incoming messages. Translation requests contain rule phrases, not Discord messages. The separate optional AI classifier can still verify rule-matched messages as described below. Translation requires API requests and may use quota or incur charges on a billed project. Failed translations are retried after an hour; check `sudo journalctl -u issuescan -f` for progress.
+
+Configure these in `.env` and restart IssueScan after changes:
+
+```dotenv
+RULE_TRANSLATION_ENABLED=on
+RULE_TRANSLATION_LANGUAGES=es,fr,pt,de,ru,uk,ar,tr,hi,id,vi,zh,ja,ko,th
+AI_TRANSLATION_MODEL=gemini-3.5-flash-lite
+```
+
+Also supported are `it`, `fa`, `pl`, and `tl`. Set `RULE_TRANSLATION_ENABLED=off` to disable translated matching and generation. Changing the language list or translation model regenerates translations. Matching uses phrase boundaries for spaced languages and substring matching for scripts commonly written without spaces. Translations can miss slang or produce overly broad matches, especially for exclusions; review alert quality when enabling them.
+
+### Translation rate limits
+
+The background worker spaces requests evenly and persists its usage and cooldown across restarts. Defaults are deliberately conservative.
+
+```dotenv
+RULE_TRANSLATION_RPM=5
+RULE_TRANSLATION_REQUESTS_PER_DAY=100
+RULE_TRANSLATION_INPUT_TPM=10000
+```
+
+The daily cap uses a rolling 24-hour window. Input tokens are estimated conservatively from the request size. Failed attempts also count. On rate limits or temporary failures, the worker backs off exponentially and honors the server's `Retry-After` header when supplied. Pending rules remain queued.
+
+Check your project's actual limits in [AI Studio](https://aistudio.google.com/rate-limit) and leave headroom for other applications and the separate message classifier. These settings limit translation traffic only. Restart IssueScan after changing them.
+
 The optional AI classifier verifies messages selected by the local rules. IssueScan sends a new non-bot text message to the AI service only when it matches an enabled topic, problem, help, or detail rule, or is a recognized follow-up to a recent rule-matched issue. Exclusion rules block it. Messages with no matching rule or related follow-up are not sent. A rule match is not proof of an issue: AI still decides whether it is an unresolved problem or help request. For a follow-up, AI receives the related message from the two-minute memory window; IssueScan does not save that context as history.
 
 Set `AI_API_KEY` in `.env`, restart IssueScan, then use `/ai on`. The AI service returns a category and confidence, which IssueScan uses to decide whether to alert. The AI confidence setting takes precedence over `/threshold`, including literal mode. `/ai off` returns to local rule and score behavior. The free API tier has quotas and may use submitted content to improve its products; review the service's data terms before enabling it for server messages.
