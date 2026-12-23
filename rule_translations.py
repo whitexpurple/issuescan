@@ -139,6 +139,29 @@ class RuleTranslator:
         self.config_key = hashlib.sha256(json.dumps(
             [VERSION, self.model, self.languages]).encode()).hexdigest()
 
+    def status(self):
+        """Read a snapshot without making an API request or reserving quota."""
+        now = time.time()
+        conn = get_connection()
+        try:
+            total, completed, deferred = conn.execute("""SELECT COUNT(*),
+                COALESCE(SUM(CASE WHEN s.completed=1 THEN 1 ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN s.completed=0 AND s.next_attempt>? THEN 1 ELSE 0 END),0)
+                FROM support_rules r LEFT JOIN rule_translation_state s
+                ON s.rule_id=r.id AND s.source_phrase=r.phrase AND s.config_key=?
+                WHERE r.enabled=1""", (now, self.config_key)).fetchone()
+            minute, tokens, day = conn.execute("""SELECT
+                COALESCE(SUM(CASE WHEN attempted_at>? THEN 1 ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN attempted_at>? THEN input_tokens ELSE 0 END),0),
+                COUNT(*) FROM translation_api_requests WHERE attempted_at>?""",
+                (now - 60, now - 60, now - 86400)).fetchone()
+            row = conn.execute("SELECT cooldown_until FROM translation_api_budget WHERE id=1").fetchone()
+            cooldown = max(0, (row[0] if row else 0) - now)
+            return {"total": total, "completed": completed, "deferred": deferred,
+                    "minute": minute, "tokens": tokens, "day": day, "cooldown": cooldown}
+        finally:
+            conn.close()
+
     async def translate(self, phrase, category, exclusion):
         properties = {code: {"type": "array", "items": {"type": "string"}}
                       for code in self.languages}

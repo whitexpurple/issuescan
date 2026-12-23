@@ -5,6 +5,7 @@ import os
 import sqlite3
 import time
 import logging
+import math
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
@@ -16,6 +17,7 @@ from discord_session import DiscordConnectionError, login_request
 from delivery import chunks
 from database import get_connection
 from ai_classifier import configured_api_key
+from rule_translations import RuleTranslator
 from support_feedback import BUTTON_TTL_SECONDS, feedback_markup, save_feedback
 
 SETUP_TTL = 300
@@ -531,6 +533,47 @@ async def threshold(update, context):
     finally:
         conn.close()
     await update.effective_message.reply_text(f"Support alert threshold set to {value}.")
+
+
+async def translations(update, context):
+    if not is_authorized(update):
+        return
+    if context.args and [arg.lower() for arg in context.args] != ["status"]:
+        await update.effective_message.reply_text("Usage: /translations status")
+        return
+    translator = RuleTranslator()
+    stats = translator.status()
+    pending = stats["total"] - stats["completed"]
+    if not translator.enabled:
+        state = "Disabled"
+    elif not translator.languages:
+        state = "No languages configured"
+    elif not translator.key:
+        state = "Waiting for AI API key"
+    elif not pending:
+        state = "Up to date"
+    elif stats["cooldown"] > 0:
+        state = "Paused for API cooldown"
+    elif stats["day"] >= translator.budget.daily:
+        state = "Waiting for daily budget"
+    elif stats["minute"] >= translator.budget.rpm or stats["tokens"] >= translator.budget.tpm:
+        state = "Waiting for minute budget"
+    else:
+        state = "Processing or queued"
+    cooldown = (f"{math.ceil(stats['cooldown'] / 60)} min remaining"
+                if stats["cooldown"] > 0 else "None")
+    await update.effective_message.reply_text(
+        f"🌍 Translation Status\n"
+        f"Status: {state}\n"
+        f"Languages: {len(translator.languages)} ({', '.join(translator.languages) or 'None'})\n"
+        f"Rules translated: {stats['completed']}/{stats['total']}\n"
+        f"Pending rules: {pending}\n"
+        f"Rules awaiting retry: {stats['deferred']}\n\n"
+        f"Requests last minute: {stats['minute']}/{translator.budget.rpm}\n"
+        f"Requests last 24h: {stats['day']}/{translator.budget.daily}\n"
+        f"Estimated input tokens last minute: {stats['tokens']}/{translator.budget.tpm}\n"
+        f"API cooldown: {cooldown}\n\n"
+        "Counts cover translation requests only.")
 
 
 async def ai(update, context):
@@ -1189,6 +1232,7 @@ def register_handlers(application):
                              ("cancel", cancel), ("status", status), ("report", report), ("feedback", feedback),
                              ("rules", rules), ("ruleadd", ruleadd), ("ruleexclude", ruleexclude),
                              ("ruledel", ruledel), ("threshold", threshold), ("ai", ai),
+                             ("translations", translations),
                              ("lookback", lookback),
                              ("servers", servers), ("accounts", accounts),
                              ("server", server_account_picker)):

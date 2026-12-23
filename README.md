@@ -76,6 +76,8 @@ IssueScan keeps up to six recent messages per channel in memory for two minutes.
 
 Useful and Not an issue votes adjust future scoring for the same matched-rule combination by up to two points; in literal mode, a combination is suppressed after its negative votes exceed positive votes by at least two. Spam votes do not change broad rule scores. Feedback labels are retained with alert metadata for 30 days, and aggregate pattern counts are stored for learning. `/feedback [1-20]` shows recent labeled examples and common phrases. Automatic button expiry applies to alerts delivered after this feature is installed.
 
+Use `/translations status` or `/translations` in the authorized private Telegram chat to see translation progress, pending retries, recent request counts, estimated input tokens, and cooldown. Viewing status makes no AI request.
+
 ## Alerts and lookback
 
 Alerts include server, channel, author, message link, matched phrases, score, and a short excerpt. Alert records retain only the message ID, metadata, matched phrases, excerpt, and timestamp. The durable event inbox temporarily holds incoming event payloads until processed; it is cleared after processing. Telegram delivery is queued with retry and deduplication. Delivery is at least once if a send outcome is ambiguous.
