@@ -9,6 +9,7 @@ from collections import deque
 from functools import lru_cache
 
 from ai_classifier import AIClassifier, ISSUE_TYPE_LABELS
+from alert_translation import AlertTranslator
 from database import get_connection
 from delivery import TelegramNotification
 from rule_translations import RuleTranslator
@@ -48,6 +49,7 @@ class SupportMonitor:
         self.client, self.outbox, self.account_name = client, outbox, account_name
         self.ai = AIClassifier()
         self.translator = RuleTranslator()
+        self.alert_translator = AlertTranslator(self.translator)
         self.last_error = None
         self.scanned_messages = 0
         self.alert_count = 0
@@ -250,6 +252,13 @@ class SupportMonitor:
             if used_context:
                 notification.field("Context", "Replying to a recent likely support issue")
             notification.field("Message", excerpt)
+            try:
+                english = await self.alert_translator.translate(excerpt)
+            except Exception as error:
+                logger.warning("Alert translation skipped (%s).", type(error).__name__)
+                english = None
+            if english:
+                notification.field("Translation", english)
             notification.link("View Message in Discord", self.message_link(guild_id, channel_id, message_id))
             text, entities = notification.render()
             with conn:

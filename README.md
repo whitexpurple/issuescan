@@ -78,6 +78,8 @@ Useful and Not an issue votes adjust future scoring for the same matched-rule co
 
 Use `/translations status` or `/translations` in the authorized private Telegram chat to see translation progress, pending retries, recent request counts, estimated input tokens, and cooldown. Viewing status makes no AI request.
 
+Qualifying non-English alerts can include a `Translation` field below the original message. IssueScan checks language locally first, then uses the configured translation model when needed. It translates the displayed excerpt. Set `ALERT_ENGLISH_TRANSLATION=off` to disable this. If the API is unavailable or the shared translation budget is exhausted, the original alert is still delivered without a translation. Alert translations count toward the translation request and estimated input-token limits.
+
 ## Alerts and lookback
 
 Alerts include server, channel, author, message link, matched phrases, score, and a short excerpt. Alert records retain only the message ID, metadata, matched phrases, excerpt, and timestamp. The durable event inbox temporarily holds incoming event payloads until processed; it is cleared after processing. Telegram delivery is queued with retry and deduplication. Delivery is at least once if a send outcome is ambiguous.
